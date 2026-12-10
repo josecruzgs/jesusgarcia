@@ -42,7 +42,7 @@ type Platica = { conversation_id: string };
 type Detalle = {
   conversation_id: string;
   status?: string;
-  metadata?: { start_time_unix_secs?: number; call_duration_secs?: number; phone_call?: { external_number?: string; call_result?: string }; error?: { reason?: string | null; error_type?: string } | null };
+  metadata?: { start_time_unix_secs?: number; call_duration_secs?: number; phone_call?: { external_number?: string; call_result?: string }; error?: { code?: number | null; reason?: string | null; error_type?: string } | null };
   analysis?: { data_collection_results?: Record<string, { value?: unknown }>; transcript_summary?: string };
   transcript?: { role?: string; message?: string | null }[];
 };
@@ -131,13 +131,17 @@ async function importarDe(c: Campana, limite: number) {
     const pago = /payment|pago|billing|quota|credit/i.test(motivo);
     // Un número que la línea no permite marcar («Account not authorized to call +52…») no es falla de la línea: es ese número,
     // y se aparta como número malo. Tomado como falla general, ese número volvía a ser el primero de la fila y frenaba todo.
-    const numeroNoPermitido = esNumeroNoPermitido(motivo);
+    // «404 Not Found» de la compañía de destino: ese número no existe. Tomado como falla general, volvía a la fila y era el
+    // primero otra vez: el 5 dic ocho números así se marcaron 2,810 veces con el aviso puesto y el resto de la lista parada.
+    // Si de golpe muchos números distintos dan 404, ya no son los números sino la ruta: entonces sí es falla general.
+    const inexistente = d.metadata?.error?.code === 404 && !(await muchosInexistentes());
+    const numeroNoPermitido = esNumeroNoPermitido(motivo) || inexistente;
     const fallaDeSistema = !numeroNoPermitido && (pago || /initiali[sz]|internal|auth|permission|forbidden|not allowed|invalid/i.test(`${motivo} ${d.metadata?.error?.error_type ?? ""}`));
     // Con el timbre de 20 s, la que nadie contestó queda «initiated» con call_result «no_answer» (o «busy»): sí fue intento.
     const resultadoTel = (d.metadata?.phone_call?.call_result ?? "").toLowerCase();
     const sinRespuesta = ["no_answer", "no-answer", "busy", "canceled", "cancelled"].includes(resultadoTel);
-    if (numeroNoPermitido && st === "failed") {
-      const nota = "La línea telefónica no permite llamar a este número (permisos de Twilio).";
+    if (numeroNoPermitido && (st === "failed" || resultadoTel === "failed")) {
+      const nota = inexistente ? NOTA_INEXISTENTE : "La línea telefónica no permite llamar a este número (permisos de Twilio).";
       if (ya) await EncuestaLlamadaModel.updateOne({ _id: ya._id }, { $set: { estado: "NO_SALIO", fin: new Date(), segundos: 0, notas: nota } });
       else await EncuestaLlamadaModel.create({ cuestionarioId: c.id, prueba: true, estado: "NO_SALIO", externoId: id, ...telefonoDeLlamada(tel, true), inicio: new Date(arranco), fin: new Date(), segundos: 0, notas: nota });
       if (tel) await apartarNumero(tel);
@@ -280,6 +284,11 @@ async function avisarFallaDeVoz(tipo: string, motivo = "", cuando = Date.now()) 
     const corriendo = await EncuestaCuestionarioModel.find({ estado: "CORRIENDO" }).select("_id").lean<{ _id: Types.ObjectId }[]>();
     for (const x of corriendo) await ponerEstado(String(x._id), "PAUSADA", "Pausada sola: el servicio de voz pide un pago pendiente.");
   }
+}
+const NOTA_INEXISTENTE = "La compañía telefónica dice que este número no existe (404).";
+/** Más de 20 números distintos con 404 en 10 minutos: eso ya no es una lista con números malos, es la ruta caída. */
+async function muchosInexistentes() {
+  return (await EncuestaLlamadaModel.countDocuments({ estado: "NO_SALIO", notas: NOTA_INEXISTENTE, fin: { $gte: new Date(Date.now() - 10 * 60_000) } })) > 20;
 }
 const esNumeroNoPermitido = (motivo: string) => /not authorized to call \+?\d|is not a valid phone number|invalid ['"]?to['"]? phone/i.test(motivo);
 /** Ese número no se puede marcar: sale de todas las filas como número malo (no cuenta en el total de la meta). */
