@@ -154,11 +154,21 @@ async function importarDe(c: Campana, limite: number) {
       const contactoId = ya?.contactoId ?? (await destinatarioEnCurso());
       if (ya) await EncuestaLlamadaModel.updateOne({ _id: ya._id }, { $set: { estado: "NO_SALIO", fin: new Date(), segundos: 0, notas: nota } });
       else await EncuestaLlamadaModel.create({ cuestionarioId: c.id, prueba: !contactoId, estado: "NO_SALIO", externoId: id, ...telefonoDeLlamada(tel, !contactoId), contactoId, inicio: new Date(arranco), fin: new Date(), segundos: 0, notas: nota });
+      // Un número que no sale una y otra vez mientras la línea sí conecta a otros es ese número, no la línea. El 17 dic
+      // veintitrés números que la compañía de destino rechazaba con «500» se marcaron 1,000 veces en 45 minutos (uno solo,
+      // 728): cada uno volvía a la fila sin gastar su intento, quedaba primero otra vez y el resto de la lista no avanzaba.
+      if (!pago && tel && (await fallasSeguidas(huella(tel))) >= FALLAS_PARA_APARTAR && (await otraSalioDesde(Date.now() - 2 * 3600_000))) {
+        if (ya) await EncuestaLlamadaModel.updateOne({ _id: ya._id }, { $set: { notas: NOTA_NO_CONECTA } });
+        await apartarNumero(tel);
+        nuevas++;
+        continue;
+      }
       if (contactoId) await devolverDestinatario(c.id, contactoId);
       // Una sola que no salió mientras las de su misma vuelta sí sonaron es un tropiezo de la plataforma, no la línea caída:
-      // no se avisa a todos (el 2 dic una sola con «500» dejó el aviso puesto tres días con las llamadas saliendo bien).
+      // no se avisa a todos (el 2 dic una sola con «500» dejó el aviso puesto tres días con las llamadas saliendo bien). Y
+      // un mismo número fallando muchas veces tampoco: la línea está caída cuando fallan números distintos.
       if (pago) await avisarFallaDeVoz("PAGO", motivo, arranco);
-      else if (fallaDeSistema && !(await otraSalioDesde(arranco - 5 * 60_000))) await avisarFallaDeVoz("SERVICIO", motivo, arranco);
+      else if (fallaDeSistema && !(await otraSalioDesde(arranco - 5 * 60_000)) && (await numerosQueNoSalen()) >= NUMEROS_PARA_AVISO) await avisarFallaDeVoz("SERVICIO", motivo, arranco);
       nuevas++;
       continue;
     }
@@ -286,6 +296,21 @@ async function avisarFallaDeVoz(tipo: string, motivo = "", cuando = Date.now()) 
   }
 }
 const NOTA_INEXISTENTE = "La compañía telefónica dice que este número no existe (404).";
+const NOTA_NO_CONECTA = "No salió varias veces seguidas mientras la línea sí conectaba otras llamadas: se aparta como número malo.";
+/** Cuántas veces seguidas puede no salir un número (con la línea funcionando) antes de apartarlo como malo. */
+const FALLAS_PARA_APARTAR = 3;
+/** Cuántos números distintos tienen que estar fallando para tomarlo como la línea caída. */
+const NUMEROS_PARA_AVISO = 3;
+/** Las veces que ese número no salió desde la última vez que sí (en las últimas 24 horas), contando la de ahora. */
+async function fallasSeguidas(laHuella: string) {
+  const ultimaBuena = await EncuestaLlamadaModel.findOne({ huella: laHuella, estado: { $nin: ["NO_SALIO", "EN_CURSO"] } }).sort({ inicio: -1 }).select("inicio").lean<{ inicio: Date }>();
+  const desde = Math.max(Date.now() - 24 * 3600_000, ultimaBuena ? new Date(ultimaBuena.inicio).getTime() : 0);
+  return EncuestaLlamadaModel.countDocuments({ huella: laHuella, estado: "NO_SALIO", inicio: { $gt: new Date(desde) } });
+}
+/** Cuántos números distintos no salieron en los últimos 10 minutos. */
+async function numerosQueNoSalen() {
+  return (await EncuestaLlamadaModel.distinct("huella", { estado: "NO_SALIO", fin: { $gte: new Date(Date.now() - 10 * 60_000) }, huella: { $ne: null } })).length;
+}
 /** Más de 20 números distintos con 404 en 10 minutos: eso ya no es una lista con números malos, es la ruta caída. */
 async function muchosInexistentes() {
   return (await EncuestaLlamadaModel.countDocuments({ estado: "NO_SALIO", notas: NOTA_INEXISTENTE, fin: { $gte: new Date(Date.now() - 10 * 60_000) } })) > 20;
@@ -440,7 +465,9 @@ async function marcarCampana(c: Campana, cupo: number) {
   const saltadas: { telefono: string; porQue: string }[] = [];
   if (cupo <= 0) return { marcadas, saltadas, sinPorMarcar: false };
   const { intentos, esperaMin } = c.reintentos;
-  const primero = await EncuestaDestinatarioModel.find({ campanaId: c.id, estado: "PENDIENTE" }).sort({ intentos: 1, createdAt: 1 }).limit(cupo * 2).select("contactoId estado").lean<Fila[]>();
+  // `ultimoIntento` antes que el alta: uno que se intentó y no salió vuelve a «pendiente» sin gastar su intento, y por
+  // antigüedad volvía a quedar primero. Así va detrás de los que nunca se llamaron (que lo tienen vacío y salen antes).
+  const primero = await EncuestaDestinatarioModel.find({ campanaId: c.id, estado: "PENDIENTE" }).sort({ intentos: 1, ultimoIntento: 1, createdAt: 1 }).limit(cupo * 2).select("contactoId estado").lean<Fila[]>();
   const reintentos = primero.length >= cupo || intentos <= 1 ? [] : await EncuestaDestinatarioModel.find({
     campanaId: c.id, estado: { $in: POR_REMARCAR }, intentos: { $lt: intentos }, ultimoIntento: { $lt: new Date(Date.now() - esperaMin * 60_000) },
   }).sort({ intentos: 1, ultimoIntento: 1 }).limit(cupo * 2).select("contactoId estado").lean<Fila[]>();
@@ -529,12 +556,15 @@ export async function seguirCampanas() {
   const parte = Math.max(1, Math.ceil(total / Math.max(1, lista.length)));
   // Con aviso de falla activo se prueba con una sola: si sale, el aviso se quita y la siguiente vuelta usa todas las líneas.
   const conAviso = !!(await avisoDeVoz());
+  // Y una por minuto: cada falla llega en segundos y dispara otra vuelta, así que «de una en una» podía ser una cada
+  // dos o tres segundos.
+  const probandoHaceRato = conAviso && !!(await EncuestaLlamadaModel.exists({ inicio: { $gte: new Date(Date.now() - 60_000) } }));
   for (const c of lista) {
     const fin = motivoDeFin(c, await progresoDe(c));
     if (fin) { await ponerEstado(c.id, "TERMINADA", fin); continue; }
     if (!horarioDe(c).abierto) continue; // fuera de su horario espera, sin dejar de estar corriendo
     const libres = Math.max(0, total - (await lineasOcupadas()));
-    if (!libres || (conAviso && marcadas >= 1)) break;
+    if (!libres || probandoHaceRato || (conAviso && marcadas >= 1)) break;
     const propias = await lineasOcupadas(c.id);
     const cupo = Math.min(libres, Math.max(0, (c.lineas > 0 ? c.lineas : parte) - propias), conAviso ? 1 : Infinity);
     if (!cupo) continue;
